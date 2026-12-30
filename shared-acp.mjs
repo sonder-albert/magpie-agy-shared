@@ -24,6 +24,17 @@ const invoke = {
 const hosts = new Map()
 const nonce = (bytes) => randomBytes(bytes).toString("hex")
 const failure = (status, message) => Object.assign(new Error(message), { status })
+// agy 1.6.5 can report an over-limit prompt as a warning message and a
+// successful end_turn with no usage. Let Codex see the real error so it
+// can compact. Only classify the exact CLI diagnostic, never quoted prose.
+const limitNotice = /^⚠\uFE0F?\s+INVALID_ARGUMENT \(code 400\): The input token count exceeds the maximum number of tokens allowed \((\d+)\); input token count: (\d+)\.?$/
+function overflow(text) {
+  const match = limitNotice.exec(text.trim())
+  if (!match || Number(match[2]) <= Number(match[1])) return null
+  return Object.assign(failure(400, "Input exceeds the model context window (" + match[2] + " input tokens, limit " + match[1] + "). Compact this conversation before continuing."), {
+    code: "context_length_exceeded", kind: "invalid_request_error", noRetry: true,
+  })
+}
 const cancelled = () => failure(499, "the request was cancelled")
 const remove = dir => fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {})
 
@@ -246,12 +257,26 @@ class Turn {
         (opts.search ? " Use search_web for web searches." : "")
       : opts.instructions(false, pdfDir, true, opts.search)
     if (this.ended || this.host.dead) throw cancelled()
-    if (tools) this.host.routes.set(this.key, this)
     const append = caps._meta?.antigravity?.systemPrompt?.append === true
-    const session = await this.host.rpc("session/new", {
+    const text = (append ? "" : rules + "\n\n") + defuseSlashCommands(prompt)
+    // Staged documents, command escaping or inline rules can grow a prompt
+    // after the UTF-8 split. A truncated instruction is not a valid request.
+    if (Buffer.byteLength(text) > 192_000) throw failure(400, "Final ACP message too long. Shorten the message or tool definitions.")
+    const history = opts.steps?.length > 0
+    if (history) {
+      if (!caps.sessionCapabilities?.resume || !append) throw failure(503, "Update agy: long conversations need ACP session/resume and system prompt support")
+      // A fresh conversation per replay, scoped to this host's workspace.
+      // No existing CLI or sibling conversation is ever selected by name.
+      this.seedId = opts.seed(opts.steps, this.host.dir)
+      if (!this.seedId) throw failure(503, "Could not prepare ACP history")
+    }
+    if (tools) this.host.routes.set(this.key, this)
+    const session = await this.host.rpc(history ? "session/resume" : "session/new", {
+      ...(history ? { sessionId: this.seedId } : {}),
       cwd: this.host.dir, mcpServers,
       ...(append ? { _meta: { antigravity: { systemPrompt: { append: rules } } } } : {}),
     })
+    if (history && session?.sessionId !== this.seedId) throw failure(502, "agy did not resume the requested conversation")
     if (typeof session?.sessionId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(session.sessionId) || this.host.sessions.has(session.sessionId)) throw failure(502, "Invalid or duplicate ACP session id")
     this.id = session.sessionId
     this.host.sessions.set(this.id, this)
@@ -264,18 +289,26 @@ class Turn {
     if (this.ended || this.host.dead) throw cancelled()
     const blocks = opts.media.map(m => ({ type: "image", mimeType: m.type, data: m.data.toString("base64") }))
     if (blocks.length && !caps.promptCapabilities?.image) throw failure(400, "This agy ACP version does not support image prompts")
-    blocks.push({ type: "text", text: (append ? "" : rules + "\n\n") + defuseSlashCommands(prompt) })
+    blocks.push({ type: "text", text })
     this.arm()
     this.request = this.host.rpc("session/prompt", { sessionId: this.id, prompt: blocks }, 0)
     this.request.then(result => {
       if (this.ended) return
       if (result?.stopReason !== "end_turn") return this.close(failure(502, "agy ACP stopped: " + result?.stopReason))
       this.usage = result.usage ?? this.usage
+      if (this.notice) {
+        const error = !this.usage && !this.live.thinking && overflow(this.notice)
+        if (error) return this.close(error)
+        this.live.text += this.notice
+        this.notice = ""
+      }
       this.close(null)
     }, error => this.close(this.classifyError(error)))
   }
 
   classifyError(error) {
+    const exceeded = overflow(error.message || "")
+    if (exceeded) return exceeded
     const info = this.classify(error.message, this.home)
     return info ? Object.assign(new Error(info.message), info, { kind: info.code }) : error
   }
@@ -294,7 +327,22 @@ class Turn {
     this.usage = update._meta?.antigravity?.turnUsage ?? this.usage
     const key = { agent_message_chunk: "text", agent_thought_chunk: "thinking" }[update.sessionUpdate]
     if (key && update.content?.type === "text") {
-      this.live[key] += update.content.text
+      // Keep the warning out of the response stream until its status is
+      // known. Real replies, including those starting with a warning sign,
+      // are delivered intact on usage, on a tool call, or at end_turn.
+      if (key === "text" && !this.live.text && !this.usage &&
+          (this.notice || update.content.text.trimStart().startsWith("⚠"))) {
+        this.notice = (this.notice || "") + update.content.text
+        if (this.notice.length <= 256) return
+        this.live.text += this.notice
+        this.notice = ""
+      } else {
+        if (this.notice) {
+          this.live.text += this.notice
+          this.notice = ""
+        }
+        this.live[key] += update.content.text
+      }
       for (const listener of this.live.listeners) listener()
     }
   }
@@ -321,6 +369,10 @@ class Turn {
     clearTimeout(this.timer)
     clearTimeout(this.idle)
     const id = "call_" + nonce(16)
+    if (this.notice) {
+      this.live.text += this.notice
+      this.notice = ""
+    }
     this.calls.set(id, reply)
     res.once("close", () => {
       if (this.calls.has(id)) this.close(failure(502, "agy disconnected during a tool call"))
@@ -390,7 +442,12 @@ class Turn {
         // Never kill a sibling mid-prompt. Retire an unhealthy host once
         // its remaining sessions drain.
         host.draining = true
+        const { seedId, forget } = this
+        if (seedId) host.exited.then(() => forget?.(seedId)).catch(() => {})
       }
+    } else if (this.seedId) {
+      // A failed resume owns only the fresh seed, never a different session.
+      try { this.forget?.(this.seedId) } catch {}
     }
     if (this.policy) await remove(this.policy)
     if (this.dir) await remove(this.dir)

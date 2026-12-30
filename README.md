@@ -25,12 +25,29 @@ magpie plugin login agy-shared
 - `AGY_TUI_MAX_PARKED`（正整数，默认不限）和 `AGY_TUI_PARK_TIMEOUT_MS`（默认一小时）控制等待队列。CLI 的 MCP 超时也可能先到。ACP 模式不支持视频输入；视频请用原 TUI 插件。恢复原路线时将模型选回 `agy-tui/`，再停用本插件即可。
 - 在 macOS arm64、Magpie 0.1.7899、agy 1.6.5 上实测。其他平台尚未实测。
 
+## 共享 ACP 长对话
+
+本地修订版使用同一个 `agy acp --process-per-session=false` 进程。单条文本超过 180,000 UTF-8 字节时，先像 TUI 一样写入本次请求独立的历史步骤，然后用 `session/resume` 载入，只把最后一段交给 `session/prompt`。需要支持恢复会话的 agy 和可写的本地会话目录。恢复失败会报错。超出模型窗口时返回 `context_length_exceeded`。压缩沿用客户端和 agy 的原生行为，超长历史的早期细节可能丢失。
+
+随包网关中间件只处理模型名以 `agy-shared/` 开头的 Responses 和 Chat 请求。在转给插件前，按原供应商策略保留最近最多 3 张、合计 4 MiB 的历史内嵌图片，其余用文字占位。保留当前轮的图片和工具结果。中间件不修改本地聊天记录。
+
 ## 真实端到端验证
 
 仅在已登录的专用本机网关执行。**会消耗模型额度**。在仓库根目录运行：
 
 ```sh
 MAGPIE_E2E_URL=http://127.0.0.1:3425 node test/swarm.e2e.mjs 65
+```
+
+长上下文测试使用真实服务，按需选择运行。以下命令要求设置 `MAGPIE_E2E_URL` 指向专用本机网关。最后一项还要求 `MAGPIE_E2E_CATALOG` 指向 Magpie 生成的 Codex 模型目录 JSON，并在 PATH 中提供 Codex CLI。百万窗口测试会消耗较多额度。
+
+```sh
+node test/history-images.e2e.mjs codex 6 5
+node test/context.e2e.mjs tool 5 240000
+node test/context.e2e.mjs pictures 1 330000
+node test/context.e2e.mjs window 1 1490000
+node test/context.e2e.mjs compact 1 1435000
+node test/codex-window.e2e.mjs 1420000
 ```
 
 脚本使用真实 HTTP 流式请求。每路先让模型携带专属参数调用同名工具，再由客户端现场生成随机标记。等全部请求到达后，逆序提交工具结果，检查每路参数、调用 ID、流内容和最终标记。可设置 `MAGPIE_E2E_MODEL` 指定另一模型。

@@ -1690,9 +1690,39 @@ export function seedSteps(messages, budget = INPUT_BUDGET) {
 export function seedOf(home, messages) {
   if (!canSeed()) return null
   const { steps, prompt, media, pdfs } = seedSteps(messages)
-  const id = writeConversation(home, steps)
-  if (id) made.add(id)
+  const id = seedHistory(home, steps)
   return id ? { id, prompt, media, ...(pdfs?.length ? { pdfs } : {}), seeded: true } : null
+}
+
+function seedHistory(home, steps, ws) {
+  const id = writeConversation(home, steps, { ws })
+  if (id) made.add(id)
+  return id
+}
+
+// ACP joins the text blocks of session/prompt into ONE agy user step.
+// Past 192,000 bytes the suffix (often the actual task or tool result)
+// disappears. Keep the short path, but resume longer requests from the
+// same structured history as the TUI. Never send a partial replay.
+function sharedInput(messages) {
+  // Skip formatting and decoding twice on an obviously large history.
+  let length = 0
+  for (const m of messages) {
+    if (typeof m?.content === "string") length += m.content.length
+    if (length > INPUT_BUDGET) break
+  }
+  if (length <= INPUT_BUDGET) {
+    try {
+      const input = turnOf(messages, INPUT_BUDGET)
+      if (!input.cut && bytes(input.prompt) <= INPUT_BUDGET) return input
+    } catch (error) {
+      if (!error.long) throw error
+    }
+  }
+  if (!canSeed() || process.env.AGY_TUI_SEED === "0") {
+    throw unfit("Long ACP conversations need local conversation storage. Enable it or compact this conversation.")
+  }
+  return seedSteps(messages, INPUT_BUDGET)
 }
 
 // writeMedia writes a turn's images and videos into dir, named in order
@@ -6773,7 +6803,9 @@ function jsonError(status, message, headers = {}, type = "agy_tui_error", more =
 // was out till tomorrow was rested an hour, and the account first in the
 // order was asked for it again every hour (CNYellowMaster on X).
 function failureResponse(error) {
-  return jsonError(error.status ?? 502, error.message, error.headers, error.kind, error.retryAfter ? { resets_in_seconds: error.retryAfter } : {})
+  const more = error.retryAfter ? { resets_in_seconds: error.retryAfter } : {}
+  if (error.code === "context_length_exceeded") Object.assign(more, { code: error.code, param: "input" })
+  return jsonError(error.status ?? 502, error.message, error.headers, error.kind, more)
 }
 
 const ACP_CLIENT_INFO = { name: "agy-shared", version: "1" }
@@ -7164,6 +7196,7 @@ export function streamOf(id, model, turn, parallel = true, offered = new Set(), 
         const refusal = error.kind
           ? { type: error.kind, status: error.status, ...(error.noRetry ? { noRetry: true } : {}), ...(error.retryAfter ? { resets_in_seconds: error.retryAfter } : {}) }
           : { type: "agy_tui_error", ...(error.status ? { status: error.status } : {}) }
+        if (error.code === "context_length_exceeded") Object.assign(refusal, { code: error.code, param: "input" })
         try { c.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: error.message, ...refusal } })}\n\n`)) } catch {}
       } finally {
         halt()
@@ -7506,10 +7539,7 @@ export async function handle(home, input, init = {}, { chatSearches = false, sea
       if (!help.includes("--process-per-session") || !help.includes("--include-default-customizations")) {
         return jsonError(503, "Update agy: shared ACP needs --process-per-session=false and --include-default-customizations=false")
       }
-      // ACP takes structured blocks, not terminal pastes. Never silently
-      // truncate the history of a request that moved between workers.
-      const input = turnOf(messages, 16 * 1024 * 1024)
-      if (input.cut) throw unfit("Conversation too large for ACP; compact it first")
+      const input = sharedInput(messages)
       if (input.media.some(m => kindOf(m.type) === "video")) throw unfit("For video input use the TUI transport")
       if (input.pdfs?.length && !/^gemini-/.test(model)) throw unfit("Only Gemini takes PDF or Office documents")
       const args = ["acp", "--process-per-session=false", "--include-default-customizations=false", ...await telemetryArgs(agy)]
@@ -7520,6 +7550,7 @@ export async function handle(home, input, init = {}, { chatSearches = false, sea
         tools, search: nativeSearch, fit: fitOf(agyModel, tools, nativeSearch),
         clientInfo: ACP_CLIENT_INFO, timeout: turnTimeout(), idleTimeout: idleTimeout(),
         instructions: sessionInstructions, stagePdfs, classify: classifyAgyFailure,
+        seed: (steps, ws) => seedHistory(home, steps, ws),
         onEnd: t => { if (parked.get(t.parkedKey)?.turn === t) takeParked(t.parkedKey) },
         forget: cid => forget(brainOf(home), cid),
       })
