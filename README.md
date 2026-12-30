@@ -25,6 +25,8 @@ magpie plugin login agy-shared
 - `AGY_TUI_MAX_PARKED`（正整数，默认不限）和 `AGY_TUI_PARK_TIMEOUT_MS`（默认一小时）控制等待队列。CLI 的 MCP 超时也可能先到。ACP 模式不支持视频输入；视频请用原 TUI 插件。恢复原路线时将模型选回 `agy-tui/`，再停用本插件即可。
 - 在 macOS arm64、Magpie 0.1.7899、agy 1.6.5 上实测。其他平台尚未实测。
 
+关闭会话失败或创建会话超时后，新请求会启动替代进程。旧进程会等其他会话结束再退出，期间两个进程可能短暂并存。退出或更换登录时，该账号的新旧进程都会结束，包括正在等待工具的会话。
+
 ## 共享 ACP 长对话
 
 本地修订版使用同一个 `agy acp --process-per-session=false` 进程。单条文本超过 180,000 UTF-8 字节时，先像 TUI 一样写入本次请求独立的历史步骤，然后用 `session/resume` 载入，只把最后一段交给 `session/prompt`。需要支持恢复会话的 agy 和可写的本地会话目录。恢复失败会报错。超出模型窗口时返回 `context_length_exceeded`。压缩沿用客户端和 agy 的原生行为，超长历史的早期细节可能丢失。
@@ -32,6 +34,8 @@ magpie plugin login agy-shared
 随包网关中间件只处理模型名以 `agy-shared/` 开头的 Responses 和 Chat 请求。在转给插件前，按原供应商策略保留最近最多 3 张、合计 4 MiB 的历史内嵌图片，其余用文字占位。保留当前轮的图片和工具结果。中间件不修改本地聊天记录。
 
 ## 真实端到端验证
+
+在 macOS 或 Linux 上实测进程切换时，将 `AGY_PATH` 设为 agy 的绝对路径，将 `MAGPIE_E2E_HOME` 设为系统临时目录下的一次性测试目录。在该目录对应的用户环境安装本地插件，仅登录 `agy-shared`。测试 `relink` 时使用关联 TUI 账号的登录方式。在包目录运行 `python3 test/lifecycle.e2e.py agy-shared close new resume relink logout`。脚本会启动独立的本机网关，暂停真实测试子进程以触发超时，核对原工具调用的返回值。**会消耗模型额度，最后会退出测试账号。**
 
 仅在已登录的专用本机网关执行。**会消耗模型额度**。在仓库根目录运行：
 

@@ -1,4 +1,4 @@
-import { sharedTurn } from "./shared-acp.mjs"
+import { checkSharedLogin, closeSharedAcp, sharedTurn } from "./shared-acp.mjs"
 import { spawn } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
 import fs from "node:fs"
@@ -444,7 +444,7 @@ function linkTuiAccount() {
   if (matches.length !== 1) return { type: "failed", error: "Expected one signed-in agy-tui account. Use Sign in with Google instead." }
   const id = matches[0].name
   return { url: "", instructions: "", method: "auto", callback: async () => ({
-    type: "success", key: "agy-shared:linked:" + id, metadata: { agyHome: id, source: "agy-tui" },
+    type: "success", key: "agy-shared:linked:" + id, metadata: { agyHome: id, source: "agy-tui", acpSignIn: randomBytes(12).toString("hex") },
   }) }
 }
 
@@ -484,31 +484,44 @@ function jwtEmail(jwt) {
   }
 }
 
-// storedEmail reads the Google email agy saved in the account's token
-// file (id_token_email, else id_token's email claim), "" when it isn't
-// there or can't be read. Local only: this plugin calls none of Google's
-// endpoints.
-export function storedEmail(home) {
-  if (!home) return ""
-  let raw
-  try {
-    raw = readTokenText(home)
-  } catch {
-    return ""
-  }
-  let text = raw.trim()
+function storedLogin(home) {
+  let text = readTokenText(home).trim()
   if (text.startsWith("go-keyring-base64:")) {
     text = Buffer.from(text.slice("go-keyring-base64:".length), "base64").toString("utf8")
   } else if (text.startsWith("go-keyring-encoded:")) {
     text = Buffer.from(text.slice("go-keyring-encoded:".length), "hex").toString("utf8")
   }
-  let stored
+  try { return JSON.parse(text) } catch { return text }
+}
+
+export function storedEmail(home) {
+  if (!home) return ""
   try {
-    stored = JSON.parse(text)
+    const stored = storedLogin(home)
+    return cleanEmail(stored?.id_token_email) || jwtEmail(stored?.id_token)
   } catch {
     return ""
   }
-  return cleanEmail(stored?.id_token_email) || jwtEmail(stored?.id_token)
+}
+
+// A fresh Google login gets a new home. A linked account can be signed in
+// again in the same home. Compare the grant, not the expiring access token
+// or incidental changes to account metadata. Never persist the digest.
+function sharedLogin(home, auth, getAuth) {
+  const revision = auth?.metadata?.acpSignIn
+  return async () => {
+    if (typeof getAuth === "function") {
+      const current = await getAuth()
+      if (homeOfAuth(current) !== home || current?.metadata?.acpSignIn !== revision) return null
+    }
+    let stored
+    try { stored = storedLogin(home) } catch (error) {
+      if (error?.code === "ENOENT") return null
+      throw error
+    }
+    const grant = stored?.token?.refresh_token || stored?.refresh_token || stored
+    return stored && sha(JSON.stringify([revision, stored?.id_token_email, grant]))
+  }
 }
 
 function emailOfAuth(auth) {
@@ -7299,7 +7312,7 @@ function respond(id, model, turn, body, searchCards = false) {
 
 const useSharedAcp = (env = process.env) => env.AGY_SHARED_TUI !== "1"
 
-export async function handle(home, input, init = {}, { chatSearches = false, searchCards = false, sharedAcp = useSharedAcp() } = {}) {
+export async function handle(home, input, init = {}, { chatSearches = false, searchCards = false, sharedAcp = useSharedAcp(), login } = {}) {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url || ""
   const imgKind = imageRoute(url)
   if (!imgKind && !/\/chat\/completions(?:$|[?#])/.test(url)) return jsonError(404, `agy-shared serves chat completions and images, not ${url}`)
@@ -7348,7 +7361,17 @@ export async function handle(home, input, init = {}, { chatSearches = false, sea
   }
   const scope = caller || session || subagent ? sha(JSON.stringify([caller, session, subagent])) : ""
   if (!home) return jsonError(401, "agy-shared: no account; sign in again", { "X-Magpie-Sign-In": "expired" })
-  if (!signedIn(home)) return jsonError(401, "agy-shared: the account's agy is signed out; sign in again", { "X-Magpie-Sign-In": "expired" })
+  if (!signedIn(home)) {
+    if (sharedAcp) await closeSharedAcp(home)
+    return jsonError(401, "agy-shared: the account's agy is signed out; sign in again", { "X-Magpie-Sign-In": "expired" })
+  }
+  if (sharedAcp) {
+    login ??= sharedLogin(home)
+    if (parked.size) {
+      try { await checkSharedLogin(home, login) }
+      catch (error) { return jsonError(error.status, error.message) }
+    }
+  }
   const model = String(body.model ?? "")
   if (model === IMAGE_MODEL_ID || model.endsWith(`/${IMAGE_MODEL_ID}`)) {
     return jsonError(400, `agy-shared: ${IMAGE_MODEL_ID} is an image-only model; use /images/generations or /images/edits`, { "x-should-retry": "false" }, "invalid_request_error")
@@ -7546,6 +7569,7 @@ export async function handle(home, input, init = {}, { chatSearches = false, sea
       settleHome(home)
       if (signal?.aborted) return jsonError(499, "the request was cancelled")
       const active = sharedTurn({
+        login,
         ...input, agy, args, home, env: agyEnv(home), scope, signal, messages, model: agyModel,
         tools, search: nativeSearch, fit: fitOf(agyModel, tools, nativeSearch),
         clientInfo: ACP_CLIENT_INFO, timeout: turnTimeout(), idleTimeout: idleTimeout(),
@@ -7821,10 +7845,13 @@ export const AgyTuiPlugin = async ({ client, magpie } = {}) => {
         const auth = typeof getAuth === "function" ? await getAuth() : getAuth
         const home = homeOfAuth(auth)
         if (home) await rememberAccount(auth, home)
+        const login = sharedLogin(home, auth, getAuth)
         return {
           baseURL: "agy-shared://local",
           apiKey: "agy-shared",
-          fetch: (input, init) => handle(home, input, init, { chatSearches: chatSearches(), searchCards, sharedAcp: sharedAcp() }),
+          fetch: (input, init) => handle(home, input, init, {
+            chatSearches: chatSearches(), searchCards, sharedAcp: sharedAcp(), login,
+          }),
         }
       },
     },
