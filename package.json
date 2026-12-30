@@ -1,0 +1,74 @@
+{
+  "name": "magpie-agy-shared",
+  "version": "0.1.0",
+  "description": "Antigravity Shared ACP for Magpie: one agy chat process per account and plugin host, with isolated sessions, tools and streams for Swarm.",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./opencode2.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "shared-acp.mjs",
+    "image.mjs",
+    "unc.mjs",
+    "oneshot-acp.mjs",
+    "cloak.mjs",
+    "live.mjs",
+    "seed.mjs",
+    "summary-worker.mjs",
+    "snapshot.mjs",
+    "snapshot-worker.mjs",
+    "login.mjs",
+    "default-agent.mjs",
+    "agy-version.mjs",
+    "tool-gate.mjs",
+    "tools.mjs",
+    "search.mjs",
+    "tool-names.mjs",
+    "tool-schema.mjs",
+    "re2-pattern.mjs",
+    "array-items.mjs",
+    "tool-budget.mjs",
+    "efforts.mjs",
+    "usage.mjs",
+    "usage-report.mjs",
+    "renewal.mjs",
+    "model-ids.mjs",
+    "platform.mjs",
+    "install.mjs",
+    "account.mjs",
+    "opencode.mjs",
+    "opencode2.mjs",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "antigravity",
+    "agy",
+    "tui",
+    "acp",
+    "swarm"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sonder-albert/magpie-agy-shared.git"
+  },
+  "scripts": {
+    "e2e": "node test/swarm.e2e.mjs"
+  },
+  "engines": {
+    "magpie": ">=0.1.5538"
+  },
+  "magpie": {
+    "name": "Antigravity Shared ACP",
+    "icon": "antigravity-color",
+    "maxConcurrency": 4
+  }
+}
