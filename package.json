@@ -1,6 +1,6 @@
 {
   "name": "magpie-agy-shared",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Antigravity Shared ACP for Magpie: one agy chat process per account and plugin host, with isolated sessions, tools and streams for Swarm.",
   "type": "module",
   "main": "./opencode.mjs",
@@ -68,7 +68,6 @@
   },
   "magpie": {
     "name": "Antigravity Shared ACP",
-    "icon": "antigravity-color",
-    "maxConcurrency": 4
+    "icon": "antigravity-color"
   }
 }
